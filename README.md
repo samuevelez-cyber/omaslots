@@ -14,8 +14,8 @@ omarchy plugin add https://github.com/samuevelez-cyber/omaslots.git --enable --y
 
 No extra packages are needed. Everything it calls ships with Omarchy: `wl-copy`
 (copying), `omarchy-launch-editor` (Open in editor), the JetBrainsMono Nerd
-Font (panel text and icons), and standard `sh`, `mkdir`, `chmod`, `stat` and
-`ls`.
+Font (panel text and icons), and standard `sh`, `mkdir`, `mktemp`, `mv`,
+`stat` and `ls`.
 
 If the icon doesn't show up in your bar, place it with
 `omarchy bar put s.omaslots`.
@@ -106,8 +106,12 @@ is never written anywhere and ends with `slots reset` or a shell restart.
   shows up in the panel straight away.
 - State: `~/.local/state/omarchy/omaslots/state.json` (or under
   `$XDG_STATE_HOME`) remembers the last slot and each slot's font.
-- Both folders are created owner-only (mode 700), and every file the plugin
-  writes is set to owner-only (mode 600) right after the write.
+- Both folders are created owner-only (mode 700) when missing, and every
+  file the plugin writes is owner-only (mode 600) from the start: a save goes
+  to a private temp file in the same folder, which then replaces the note.
+- If a folder exists but isn't a real folder of yours with mode 700, or a
+  note is a link or not a regular file, the plugin doesn't read or save it
+  and the panel shows a warning naming it (fix a folder with `chmod 700`).
 
 Nothing leaves your computer: the plugin makes no network connections. The
 only ways text leaves the notes folder are the ones you choose in the Share
@@ -143,6 +147,12 @@ bash tests/all.sh
 
 Then run `omarchy restart shell` to try your changes: hot reloads update the
 panel and bar icon but keep the old service running.
+
+## Changelog
+
+- **0.6.2**: security fix. Omaslots now refuses to read or save unless the
+  notes and state folders are real, owner-only folders of yours, and it
+  never follows symlinks: a linked note or folder is left untouched.
 
 ## License
 

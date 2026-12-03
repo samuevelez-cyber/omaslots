@@ -189,9 +189,9 @@ function editorLoad(editorSlot, selected, notes, ready) {
 //   "take"  someone else wrote, nothing local is unsaved and nobody typed
 //           for quietMs: show theirs
 //
-// 0.5.1 (B1): an echo no longer removes writes from the list. Every save
-// makes the watcher fire at least twice (the atomic rename, then the chmod
-// to 600), and reads can finish out of order, so an older write's second
+// 0.5.1 (B1): an echo no longer removes writes from the list. A save can
+// make the watcher fire more than once (before 0.6.2: the atomic rename, then
+// the chmod to 600), and reads can finish out of order, so an older write's second
 // echo used to arrive after the list had forgotten it and was taken as an
 // outside edit: the editor was patched back to an older text mid-typing,
 // and the newer echo then patched it forward again with the caret left
@@ -469,22 +469,140 @@ function checkWindow(rowLines, rowSources, lines, first, last, capacity) {
   return true
 }
 
-// ---------------------------------------------------------------- file mode
+// ---------------------------------------------------------------- safe storage
 
-// Notes and state are owner-only (600). The shell writes files with its own
-// umask (usually 022, i.e. 644), so every file the plugin writes is chmodded
-// right after the write lands. Only absolute paths to .md / .json files go
-// through; anything else is dropped. Returns null when nothing is left.
-function privateFileCommand(paths) {
-  var list = Array.isArray(paths) ? paths : [paths]
-  var safe = []
-  for (var i = 0; i < list.length; i++) {
-    var p = String(list[i] === undefined || list[i] === null ? "" : list[i])
-    if (!/^\//.test(p) || /[\n\r\0]/.test(p) || /(^|\/)\.\.(\/|$)/.test(p)) continue
-    if (!/\.(md|json)$/.test(p)) continue
-    safe.push(p)
+// 0.6.2: nothing is read, written or opened unless its folder is a real
+// directory (not a link), owned by the user, mode exactly 700, and the file
+// is one of a fixed set of plain names that is either missing or a regular
+// file (never a link, even a dangling one, a folder, a FIFO or a device).
+// The checks run in sh right before each read, write and editor launch.
+
+// The only files the plugin ever touches, each directly inside its folder.
+function isStorageName(name) {
+  var s = String(name === undefined || name === null ? "" : name)
+  if (s === "" || s === "." || s === ".." || s.indexOf("/") !== -1) return false
+  return /^([1-9]\.md|state\.json)$/.test(s)
+}
+
+function noteFileNames(count) {
+  var out = []
+  for (var i = 1; i <= (count || MaxSlots); i++) out.push(i + ".md")
+  return out
+}
+
+// safe_dir DIR: a real directory (one lstat: a link swapped in fails), ours,
+// mode exactly 700. safe_target DIR NAME: a plain name, and the file is
+// missing or a regular file.
+var StorageChecks = 'safe_dir() {\n'
+  + '  [ -n "$1" ] && [ ! -L "$1" ] && [ -d "$1" ] || return 1\n'
+  + '  [ "$(stat -c "%F %u %a" -- "$1")" = "directory $(id -u) 700" ]\n'
+  + '}\n'
+  + 'safe_target() {\n'
+  + '  case $2 in ""|.|..|*/*) return 1 ;; esac\n'
+  + '  [ -L "$1/$2" ] && return 1\n'
+  + '  [ -e "$1/$2" ] || return 0\n'
+  + '  case $(stat -c %F -- "$1/$2") in "regular file"|"regular empty file") return 0 ;; esac\n'
+  + '  return 1\n'
+  + '}\n'
+
+// Setup: each folder is created (umask 077) only when nothing is there, then
+// verified. One that exists but fails the check is never repaired or
+// followed: its path goes to stdout and the script fails.
+var SetupScript = 'umask 077\n' + StorageChecks
+  + 'for d do\n'
+  + '  case $d in /*) ;; *) printf "%s\\n" "$d"; exit 1 ;; esac\n'
+  + '  if [ ! -e "$d" ] && [ ! -L "$d" ]; then\n'
+  + '    mkdir -p -- "$(dirname -- "$d")" && mkdir -- "$d" || { printf "%s\\n" "$d"; echo "omaslots: could not create $d" >&2; exit 1; }\n'
+  + '  fi\n'
+  + '  safe_dir "$d" || { printf "%s\\n" "$d"; echo "omaslots: $d is not a private folder (a real directory of yours, mode 700); not touching it" >&2; exit 1; }\n'
+  + 'done\n'
+
+function setupCommand(dirs) {
+  var list = Array.isArray(dirs) ? dirs : [dirs]
+  for (var i = 0; i < list.length; i++) if (!safeAbsolutePath(list[i])) return null
+  return ["sh", "-c", SetupScript, "sh"].concat(list)
+}
+
+// Before a read: "dir unsafe" (and exit 1), or one "<name> ok|missing|unsafe"
+// line per name.
+var CheckScript = StorageChecks
+  + 'd=$1; shift\n'
+  + 'safe_dir "$d" || { echo "dir unsafe"; exit 1; }\n'
+  + 'for n do\n'
+  + '  if safe_target "$d" "$n"; then\n'
+  + '    if [ -e "$d/$n" ]; then echo "$n ok"; else echo "$n missing"; fi\n'
+  + '  else echo "$n unsafe"; fi\n'
+  + 'done\n'
+
+function checkCommand(dir, names) {
+  var list = Array.isArray(names) ? names : [names]
+  if (!safeAbsolutePath(dir) || !list.length) return null
+  for (var i = 0; i < list.length; i++) if (!isStorageName(list[i])) return null
+  return ["sh", "-c", CheckScript, "sh", dir].concat(list)
+}
+
+// CheckScript output -> { dirOk, status: { name: "ok"|"missing"|"unsafe" } }.
+// A name the script didn't report counts as unsafe.
+function parseCheck(raw, names) {
+  var text = String(raw || "")
+  var out = { dirOk: !/^dir unsafe$/m.test(text) && text !== "", status: {} }
+  var list = names || []
+  for (var i = 0; i < list.length; i++) out.status[list[i]] = "unsafe"
+  if (!out.dirOk) return out
+  var lines = text.split("\n")
+  for (var l = 0; l < lines.length; l++) {
+    var m = lines[l].match(/^(\S+) (ok|missing|unsafe)$/)
+    if (m && out.status.hasOwnProperty(m[1])) out.status[m[1]] = m[2]
   }
-  return safe.length ? ["chmod", "600", "--"].concat(safe) : null
+  return out
+}
+
+// The save: the text arrives on stdin, never on the command line. The
+// folder and name are re-checked, a temp file is made INSIDE the folder
+// (mktemp: exclusive create, 600 under umask 077), filled, verified (ours,
+// 600, exactly $3 bytes, so a cut-off stdin never replaces a note), the
+// target is checked once more, and mv -T renames the temp over it (rename
+// replaces a link itself and never follows it). On any failure only the
+// temp file is removed and the old note stays as it was.
+var WriteScript = 'umask 077\n' + StorageChecks
+  + 'd=$1 n=$2 size=$3 tmp=\n'
+  + 'fail() { [ -n "$tmp" ] && rm -f -- "$tmp"; echo "omaslots: not saved: $*" >&2; exit 1; }\n'
+  + 'trap \'fail interrupted\' HUP INT TERM\n'
+  + 'case $size in ""|*[!0-9]*) fail "bad size" ;; esac\n'
+  + 'safe_dir "$d" || fail "$d is not a private folder"\n'
+  + 'safe_target "$d" "$n" || fail "$d/$n is a link or not a regular file"\n'
+  + 'tmp=$(mktemp -- "$d/.$n.XXXXXXXXXX") || { tmp=; fail "no temp file in $d"; }\n'
+  + 'cat > "$tmp" || fail "write failed"\n'
+  + '[ ! -L "$tmp" ] && [ -f "$tmp" ] && [ "$(stat -c "%u %a %s" -- "$tmp")" = "$(id -u) 600 $size" ] || fail "temp file check failed"\n'
+  + 'safe_dir "$d" || fail "$d is not a private folder"\n'
+  + 'safe_target "$d" "$n" || fail "$d/$n is a link or not a regular file"\n'
+  + 'mv -T -f -- "$tmp" "$d/$n" || fail "rename failed"\n'
+
+// UTF-8 bytes of a JS string (a lone surrogate counts as U+FFFD, 3 bytes).
+function utf8Length(text) {
+  var s = String(text === undefined || text === null ? "" : text)
+  var n = 0
+  for (var i = 0; i < s.length; i++) {
+    var c = s.charCodeAt(i)
+    if (c < 0x80) n += 1
+    else if (c < 0x800) n += 2
+    else if (c >= 0xD800 && c <= 0xDBFF && i + 1 < s.length
+      && s.charCodeAt(i + 1) >= 0xDC00 && s.charCodeAt(i + 1) <= 0xDFFF) { n += 4; i++ }
+    else n += 3
+  }
+  return n
+}
+
+function writeCommand(dir, name, text) {
+  if (!safeAbsolutePath(dir) || !isStorageName(name)) return null
+  return ["sh", "-c", WriteScript, "sh", dir, String(name), String(utf8Length(text))]
+}
+
+// "~/Documents/Omaslots" for the warning line.
+function tildePath(p, home) {
+  var s = String(p === undefined || p === null ? "" : p)
+  var h = String(home || "")
+  return h !== "" && h !== "/" && s.indexOf(h + "/") === 0 ? "~" + s.slice(h.length) : s
 }
 
 // ---------------------------------------------------------------- labels
@@ -1252,10 +1370,16 @@ function saveCommand(dir, name) {
   return ["sh", "-c", SaveScript, "sh", dir, name]
 }
 
-// "Open in editor": omarchy-launch-editor on the slot's own file.
+// "Open in editor": omarchy-launch-editor on the slot's own file, only after
+// the same folder and file checks as a save (an unsafe slot is refused).
+var OpenScript = StorageChecks
+  + 'safe_dir "$1" && safe_target "$1" "$2" || { echo "omaslots: not opening $1/$2: not a private folder or not a regular file" >&2; exit 1; }\n'
+  + 'exec omarchy-launch-editor "$1/$2"\n'
+
 function editorCommand(path) {
   if (!safeAbsolutePath(path) || !/\/[1-9]\.md$/.test(path)) return null
-  return ["omarchy-launch-editor", path]
+  var cut = path.lastIndexOf("/")
+  return ["sh", "-c", OpenScript, "sh", path.slice(0, cut), path.slice(cut + 1)]
 }
 
 // Both copies go to wl-copy on stdin as plain UTF-8 text. ("Copy as

@@ -31,7 +31,15 @@ Panel {
   // is saved to this slot and only this slot. Whenever it differs from `dot`,
   // syncEditor() loads the selected slot (NotesModel.editorLoad).
   property int editorSlot: -1
-  readonly property bool editable: ready && editorSlot === dot && editorSlot >= 0
+  // 0.6.2: a slot whose folder or file isn't private/safe is never written,
+  // so its editor is read-only. (A pre-0.6.2 service has no isSlotSafe.)
+  readonly property bool slotSafe: !notesService || typeof notesService.isSlotSafe !== "function"
+    || notesService.isSlotSafe(dot)
+  readonly property bool editable: ready && slotSafe && editorSlot === dot && editorSlot >= 0
+  // One line naming the folder or file that isn't private ("" when fine).
+  readonly property string storageWarning: notesService && typeof notesService.storageProblem === "string"
+    && notesService.storageProblem !== "" ? strings.t("storage.unsafe").arg(notesService.storageProblem) : ""
+  readonly property bool storageBlocked: storageWarning !== "" && (!ready || !slotSafe)
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
@@ -46,6 +54,8 @@ Panel {
   readonly property color bright: pal.brightForeground
   readonly property color accent: Color.accent
   readonly property color success: pal.success
+  // The storage warning: the theme's red (slot 1's color).
+  readonly property color warn: notesService ? notesService.dotColors[0] : Color.accent
   // The status line strip and hovered cells.
   readonly property color strip: pal.lighterBackground
   // Text drawn on a slot-color fill (the active tab, the slot module).
@@ -805,6 +815,9 @@ Panel {
   // launch waits a moment so the write has landed.
   function openInEditor() {
     if (!notesService || editorSlot < 0) return
+    // An unsafe slot is refused here, and the launch itself re-checks the
+    // folder and file (NotesModel.editorCommand).
+    if (typeof notesService.isSlotSafe === "function" && !notesService.isSlotSafe(editorSlot)) return
     var path = typeof notesService.notePath === "function"
       ? notesService.notePath(editorSlot)
       : notesService.notesDir + "/" + (editorSlot + 1) + ".md"
@@ -1515,8 +1528,9 @@ Panel {
                 wrapMode: Text.Wrap
                 font.family: root.editorFamily
                 font.pixelSize: root.editorFontSize
-                color: root.dim
-                text: !root.ready ? strings.t("editor.loading")
+                color: root.storageBlocked ? root.warn : root.dim
+                text: root.storageBlocked ? root.storageWarning
+                  : !root.ready ? strings.t("editor.loading")
                   : strings.t("editor.placeholder").arg(root.dot + 1).arg(root.slotCount)
                 Accessible.ignored: true
               }
@@ -1644,11 +1658,14 @@ Panel {
             anchors.rightMargin: Style.space(8)
             height: parent.height
 
+            // The storage warning, when there is one, takes the counts' place.
             SmallText {
               id: countsLine
               anchors.verticalCenter: parent.verticalCenter
-              text: root.countsText
-              color: root.counts.selection ? root.foreground : root.dim
+              width: root.storageWarning !== "" ? parent.width : implicitWidth
+              elide: Text.ElideRight
+              text: root.storageWarning !== "" ? root.storageWarning : root.countsText
+              color: root.storageWarning !== "" ? root.warn : root.counts.selection ? root.foreground : root.dim
               opacity: root.flashText !== "" ? 0 : 1
               Behavior on opacity { NumberAnimation { duration: root.fastMs; easing.type: Easing.OutCubic } }
             }

@@ -19,6 +19,7 @@
   "footer.saved": "saved to Downloads",
   "footer.saveFailed": "couldn't save to Downloads",
   "footer.cleared": "Cleared · Ctrl+Z to undo",
+  "storage.unsafe": "Not private, not saving: %1",
   "button.symbols": "Insert symbol",
   "button.symbolsTip": "Symbols, bullets, arrows, keys · Ctrl+.",
   "button.fontToSans": "Font: monospace. Switch this slot to proportional · Ctrl+Shift+F",

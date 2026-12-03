@@ -5,6 +5,7 @@ set -euo pipefail
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 
 node "$ROOT/tests/notes-model.test.js"
+node "$ROOT/tests/safe-storage.test.js"
 
 # Every strings.t("key") used in QML exists in i18n/en.json, and the catalog parses.
 node -e '

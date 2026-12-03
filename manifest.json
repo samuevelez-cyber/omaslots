@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "s.omaslots",
   "name": "Omaslots",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "author": "Sam Velez",
   "license": "MIT",
   "description": "A scratchpad and clipboard holder in the Omarchy bar: 9 numbered note slots (5 to 9 if you prefer fewer) in a terminal-style panel that follows your theme, saved as plain Markdown files.",

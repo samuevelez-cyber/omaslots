@@ -144,35 +144,19 @@ panel = makePanel(seeded); panel.ready = true
 panel.select(8, 9); assert.equal(panel.editorSlot, 8)
 panel.select(panel.dot, 5); assert.equal(panel.editorSlot, 4, "count 9 → 5 moves the editor to slot 5")
 
-// ---- File mode helper (notes and state are chmodded to 600 after writes).
-assert.deepEqual(plain(m.privateFileCommand(["/home/u/Documents/Omaslots/4.md"])),
-  ["chmod", "600", "--", "/home/u/Documents/Omaslots/4.md"])
-assert.deepEqual(plain(m.privateFileCommand("/home/u/.local/state/omarchy/omaslots/state.json")),
-  ["chmod", "600", "--", "/home/u/.local/state/omarchy/omaslots/state.json"])
-assert.equal(m.privateFileCommand([]), null)
-assert.equal(m.privateFileCommand(["relative/1.md"]), null, "relative paths are refused")
-assert.equal(m.privateFileCommand(["/home/u/Documents"]), null, "only .md / .json files")
-assert.equal(m.privateFileCommand(["/home/u/../../etc/passwd.md"]), null, "no .. segments")
-assert.equal(m.privateFileCommand(["/tmp/a\n.md"]), null, "no newlines")
-assert.equal(m.privateFileCommand(["-rf.md"]), null)
-assert.equal(m.privateFileCommand([null, undefined]), null)
-
-// The command really leaves a file at 600, on a scratch file (never real notes).
-{
-  const os = require("node:os")
-  const { execFileSync } = require("node:child_process")
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omaslots-test-"))
-  try {
-    const f = path.join(dir, "1.md")
-    fs.writeFileSync(f, "x", { mode: 0o644 })
-    fs.chmodSync(f, 0o644)
-    const cmd = plain(m.privateFileCommand([f]))
-    execFileSync(cmd[0], cmd.slice(1))
-    assert.equal(fs.statSync(f).mode & 0o777, 0o600, "chmod helper yields mode 600")
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true })
-  }
-}
+// ---- Safe storage (0.6.2). The path-based chmod helper is gone: files are
+// written 600 from the start by the hardened writer. The scripts themselves
+// are attacked in tests/safe-storage.test.js; here, the argument guards.
+assert.equal(m.privateFileCommand, undefined, "no path-based chmod helper is left")
+assert.deepEqual(plain(m.writeCommand("/home/u/Documents/Omaslots", "4.md", "héllo")),
+  ["sh", "-c", m.WriteScript, "sh", "/home/u/Documents/Omaslots", "4.md", "6"], "size is UTF-8 bytes")
+assert.equal(m.writeCommand("relative", "1.md", ""), null, "relative folders are refused")
+assert.equal(m.writeCommand("/home/u/../etc", "1.md", ""), null, "no .. segments")
+for (const bad of ["", ".", "..", "../1.md", "a/1.md", "10.md", "0.md", "x.json", "-rf.md"])
+  assert.equal(m.writeCommand("/home/u/Documents/Omaslots", bad, ""), null, "name refused: " + bad)
+assert.equal(m.utf8Length("a€👍"), 1 + 3 + 4)
+assert.equal(m.tildePath("/home/u/Documents/Omaslots", "/home/u"), "~/Documents/Omaslots")
+assert.equal(m.tildePath("/home/uu/x", "/home/u"), "/home/uu/x")
 
 // ---- Labels: one line, no markup.
 assert.equal(m.plainLabel('<img src="https://example.invalid/t.png">'), '‹img src="https://example.invalid/t.png"›')
@@ -544,7 +528,10 @@ assert.deepEqual(plain(m.ShareActions), ["copyPlain", "copyMarkdown", "save", "o
 for (const id of plain(m.ShareActions)) assert.ok(("share." + id) in catalog, "share label in en.json: " + id)
 
 // ---- Open in editor.
-assert.deepEqual(plain(m.editorCommand("/home/u/Documents/Omaslots/4.md")), ["omarchy-launch-editor", "/home/u/Documents/Omaslots/4.md"])
+// 0.6.2: the launch re-checks the folder and file first (tests/safe-storage.test.js).
+assert.deepEqual(plain(m.editorCommand("/home/u/Documents/Omaslots/4.md")),
+  ["sh", "-c", m.OpenScript, "sh", "/home/u/Documents/Omaslots", "4.md"])
+assert.ok(/exec omarchy-launch-editor "\$1\/\$2"/.test(m.OpenScript))
 assert.equal(m.editorCommand("/home/u/Documents/Omaslots/../x/4.md"), null)
 assert.equal(m.editorCommand("/home/u/notes.txt"), null)
 assert.equal(m.editorCommand("4.md"), null)
@@ -1344,30 +1331,39 @@ assert.ok(!/editor\.text\s*=\s*fresh\s*\n\s*editor\.cursorPosition = Math\.min\(
 assert.ok(/notesService\.flushNotes\(\)/.test(panelSrc.slice(panelSrc.indexOf("function loadSlot"), panelSrc.indexOf("function selectDot"))),
   "switching slots flushes the pending save first")
 
-// ---- Data paths and privacy (Service.qml). The notes and state folders are
-// created owner-only (700), and every file the service writes is chmodded 600.
+// ---- Data paths and privacy (Service.qml). 0.6.2: the notes and state
+// folders must be verified private (created 700 only when absent, never
+// repaired), and notes and state.json are written only by the hardened
+// writer: FileViews only read, and only after the check.
 assert.ok(/readonly property string notesDir: home \+ "\/Documents\/Omaslots"/.test(serviceSrc), "notes dir path")
 assert.ok(/readonly property string stateDir: stateHome \+ "\/omarchy\/omaslots"/.test(serviceSrc), "state dir path")
-assert.ok(/command: \["sh", "-c", root\.makeDirsScript, "sh", root\.notesDir, root\.stateDir\]/.test(serviceSrc),
-  "both folders go through makeDirsScript")
-assert.equal((serviceSrc.match(/onSaved: root\.makePrivate\(path\)/g) || []).length, 2, "notes and state.json are chmodded 600 after each write")
-assert.equal((serviceSrc.match(/onSaved:/g) || []).length, 2, "no other file is written")
+assert.ok(/command: NotesModel\.setupCommand\(\[root\.notesDir, root\.stateDir\]\)/.test(serviceSrc),
+  "both folders go through SetupScript")
+assert.ok(!/makePrivate|privateFileCommand|chmod/.test(serviceSrc), "nothing is chmodded by path")
+assert.ok(!/onSaved:|setText\(|atomicWrites/.test(serviceSrc), "no FileView writes anything")
+assert.ok(!/dirsChecked \?/.test(serviceSrc), "dirsChecked alone never enables a file path")
+assert.ok(/path: root\.dirsReady \? root\.slotPaths\[index\] : ""/.test(serviceSrc), "a note is read only after its check")
+assert.ok(/path: root\.dirsReady \? root\.stateReadPath : ""/.test(serviceSrc), "state is read only after its check")
+assert.ok(/onFileChanged: root\.requestReload\(index\)/.test(serviceSrc), "a file change is re-checked before the re-read")
+assert.ok(/readonly property bool ready: dirsReady &&/.test(serviceSrc))
 {
-  const dirsScript = (serviceSrc.match(/makeDirsScript: '([^']*)'/) || [])[1]
-  assert.ok(dirsScript && /^umask 077\n/.test(dirsScript) && /chmod 700 "\$1" "\$2"/.test(dirsScript), "umask 077 + chmod 700")
   const os = require("node:os")
   const { spawnSync } = require("node:child_process")
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omaslots-dirs-"))
   try {
     const notes = path.join(dir, "Documents", "Omaslots")      // new, parent too
     const state = path.join(dir, "state", "omarchy", "omaslots")
-    fs.mkdirSync(state, { recursive: true, mode: 0o755 })        // already there, too open
-    fs.chmodSync(state, 0o755)
-    const r = spawnSync("sh", ["-c", dirsScript, "sh", notes, state])
+    let cmd = plain(m.setupCommand([notes, state]))
+    let r = spawnSync(cmd[0], cmd.slice(1))
     assert.equal(r.status, 0, String(r.stderr))
     assert.equal(fs.statSync(notes).mode & 0o777, 0o700, "new notes dir is 700")
     assert.equal(fs.statSync(path.join(dir, "Documents")).mode & 0o777, 0o700, "a parent it creates is 700 too")
-    assert.equal(fs.statSync(state).mode & 0o777, 0o700, "an existing state dir is tightened to 700")
+    assert.equal(fs.statSync(state).mode & 0o777, 0o700, "new state dir is 700")
+    fs.chmodSync(state, 0o755)                                   // already there, too open
+    r = spawnSync(cmd[0], cmd.slice(1), { encoding: "utf8" })
+    assert.notEqual(r.status, 0, "an existing 755 folder fails setup")
+    assert.equal(r.stdout.trim(), state, "and setup names it")
+    assert.equal(fs.statSync(state).mode & 0o777, 0o755, "it is never repaired")
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }

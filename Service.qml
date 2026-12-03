@@ -74,12 +74,48 @@ Item {
   property var themePalette: NotesModel.DefaultPalette
   readonly property color currentColor: dotColors[currentDot]
 
+  // dirsChecked: setup has run. dirsReady: both folders passed the check
+  // (real directory, ours, mode 700). Only dirsReady lets anything be read,
+  // written or opened (0.6.2).
   property bool dirsChecked: false
   property bool dirsReady: false
   property bool stateLoaded: false
+  // The folder setup (or a later check) refused, shown in the panel's warning.
+  property string setupProblem: ""
+  // Per slot: the path its FileView reads, "" until the file passed the check.
+  property var slotPaths: blank("")
+  // Per slot: the file is a link or not a regular file. Never read or written.
+  property var unsafeSlots: blank(false)
+  // Per slot: the last save was refused or failed (the text stays unsaved).
+  property var writeFailed: blank(false)
+  property string stateReadPath: ""
+  property bool stateUnsafe: false
+  property bool stateWriteFailed: false
+  // Slots whose file changed and should be re-read once the check passes;
+  // checkingSlots are the ones the running check answers for.
+  property var reloadWanted: blank(false)
+  property var checkingSlots: blank(false)
+  property bool checkAgain: false
+  property bool checkPending: false
   // Ready once every file is read AND the saved slot is known, so the editor's
   // first load lands on the remembered slot rather than slot 1.
-  readonly property bool ready: dirsChecked && stateLoaded && loaded.every(function(v) { return v })
+  readonly property bool ready: dirsReady && stateLoaded && loaded.every(function(v) { return v })
+
+  // What isn't private or safe right now ("" when all is well), for the
+  // panel's one-line warning: a folder, or the one file at fault.
+  readonly property string storageProblem: {
+    if (setupProblem !== "") return setupProblem
+    if (dirsChecked && !dirsReady) return NotesModel.tildePath(notesDir, home)
+    for (var i = 0; i < maxSlots; i++)
+      if (unsafeSlots[i] || writeFailed[i]) return NotesModel.tildePath(notePath(i), home)
+    if (stateUnsafe || stateWriteFailed) return NotesModel.tildePath(statePath, home)
+    return ""
+  }
+
+  // A slot the panel may edit and "Open in editor" may launch.
+  function isSlotSafe(index) {
+    return dirsReady && !unsafeSlots[NotesModel.clampDot(index, maxSlots)]
+  }
 
   function noteText(index) { return notes[NotesModel.clampDot(index, maxSlots)] }
   function hasText(index) { return !NotesModel.isEmptyNote(notes[NotesModel.clampDot(index, maxSlots)]) }
@@ -144,18 +180,25 @@ Item {
     var times = mtimes.slice()
     var saved = savedText.slice()
     var echoes = pendingWrites.slice()
+    var still = blank(false)
     for (var i = 0; i < maxSlots; i++) {
       if (!dirty[i]) continue
       // Typed and then undone back to what's on disk: leave the file (and its age) alone.
       if (notes[i] === saved[i]) continue
+      // An unsafe slot is never written; a slot whose last write is still
+      // running waits for it (writeFinished saves it again). Both stay unsaved.
+      var writer = writers.objectAt(i)
+      var cmd = NotesModel.writeCommand(notesDir, (i + 1) + ".md", notes[i])
+      if (unsafeSlots[i] || !writer || writer.busy || !cmd) { still[i] = true; continue }
       // Remembered before the write starts: its echo can't arrive earlier.
       echoes[i] = NotesModel.rememberWrite(echoes[i], notes[i], Date.now())
-      files.objectAt(i).setText(notes[i])
+      writer.startWrite(cmd, notes[i], saved[i])
+      writeWatchdog.restart()
       saved[i] = notes[i]
       times[i] = Date.now()
       wrote = true
     }
-    dirty = blank(false)
+    dirty = still
     if (!wrote) return
     pendingWrites = echoes
     savedText = saved
@@ -165,14 +208,115 @@ Item {
   }
 
   function flushState() {
-    if (!dirsReady || !stateLoaded) return
-    stateFile.setText(NotesModel.serializeState(storedDot, slotFonts))
+    if (!dirsReady || !stateLoaded || stateUnsafe) return
+    if (stateWriter.busy) { stateSaveTimer.restart(); return }
+    var text = NotesModel.serializeState(storedDot, slotFonts)
+    var cmd = NotesModel.writeCommand(stateDir, "state.json", text)
+    if (!cmd) return
+    stateWriter.startWrite(cmd, text, "")
+    writeWatchdog.restart()
+  }
+
+  // A note write ended. A failed one is not saved: the text goes back to
+  // unsaved (dirty) so the next flush tries again, and the panel warns.
+  function writeFinished(index, exitCode, text, before) {
+    if (exitCode === 0) {
+      if (writeFailed[index]) writeFailed = replaced(writeFailed, index, false)
+    } else {
+      console.warn("omaslots: slot " + (index + 1) + " was not saved (" + notePath(index) + ")")
+      writeFailed = replaced(writeFailed, index, true)
+      if (savedText[index] === text) savedText = replaced(savedText, index, before)
+      if (notes[index] !== savedText[index]) dirty = replaced(dirty, index, true)
+    }
+    // Typing that waited for this write. (After a failure the next keystroke
+    // or slot switch retries; no retry loop against a folder that stays bad.)
+    if (exitCode === 0 && dirty[index]) saveTimer.restart()
+    mtimeRefresh.restart()
+  }
+
+  function stateWriteFinished(exitCode) {
+    stateWriteFailed = exitCode !== 0
+    if (stateWriteFailed) console.warn("omaslots: state was not saved (" + statePath + ")")
+  }
+
+  // Writes that hang (stdin never closed) are stopped and count as failed.
+  function stopStuckWrites() {
+    var limit = Date.now() - 4500
+    var again = false
+    for (var i = 0; i < maxSlots; i++) {
+      var w = writers.objectAt(i)
+      if (!w || !w.busy) continue
+      if (w.startedAt < limit) w.abort(); else again = true
+    }
+    if (stateWriter.busy) { if (stateWriter.startedAt < limit) stateWriter.abort(); else again = true }
+    if (again) writeWatchdog.restart()
+  }
+
+  // Re-read slot `index` from disk, but only after the check says its file
+  // is still a regular file (or missing) in a private folder: a link swapped
+  // in after the last check is never followed.
+  function requestReload(index) {
+    reloadWanted = replaced(reloadWanted, index, true)
+    runNoteCheck()
+  }
+
+  function runNoteCheck() {
+    if (!dirsReady) return
+    // One check at a time, and its answer is used before the next starts.
+    if (notesCheck.running || checkPending) { checkAgain = true; return }
+    checkingSlots = reloadWanted
+    reloadWanted = blank(false)
+    checkPending = true
+    notesCheck.running = true
+  }
+
+  function takeNoteCheck(raw) {
+    var names = NotesModel.noteFileNames(maxSlots)
+    var result = NotesModel.parseCheck(raw, names)
+    var wanted = checkingSlots
+    checkingSlots = blank(false)
+    checkPending = false
+    if (checkAgain && !notesCheck.running) { checkAgain = false; Qt.callLater(runNoteCheck) }
+    if (!result.dirOk) {
+      console.warn("omaslots: " + notesDir + " is no longer a private folder; notes are not read or saved")
+      setupProblem = NotesModel.tildePath(notesDir, home)
+      dirsReady = false
+      slotPaths = blank("")
+      return
+    }
+    var paths = slotPaths.slice()
+    for (var i = 0; i < maxSlots; i++) {
+      if (unsafeSlots[i]) continue
+      if (result.status[names[i]] === "unsafe") {
+        console.warn("omaslots: " + notePath(i) + " is a link or not a regular file; not reading or saving it")
+        unsafeSlots = replaced(unsafeSlots, i, true)
+        paths[i] = ""
+        if (!loaded[i]) loaded = replaced(loaded, i, true)
+      } else if (paths[i] === "") {
+        paths[i] = notePath(i)
+      } else if (wanted[i]) {
+        var file = files.objectAt(i)
+        if (file) file.reload()
+      }
+    }
+    slotPaths = paths
+  }
+
+  function takeStateCheck(raw) {
+    var result = NotesModel.parseCheck(raw, ["state.json"])
+    if (result.dirOk && result.status["state.json"] !== "unsafe") {
+      stateReadPath = statePath
+      return
+    }
+    console.warn("omaslots: " + statePath + " (or its folder) is a link or not private; state is not read or saved")
+    stateUnsafe = true
+    stateLoaded = true
   }
 
   // Re-read file ages (on load, when a file changes, and when the panel opens).
   function refreshAges() {
     now = Date.now()
-    if (dirsChecked && !mtimeProcess.running) mtimeProcess.running = true
+    if (dirsReady && !mtimeProcess.running) mtimeProcess.running = true
   }
 
   // A file finished loading (at start, or after another program changed it).
@@ -213,22 +357,15 @@ Item {
       if (!recheckSlots[i]) continue
       if (Date.now() - typedAt[i] < NotesModel.TypingQuietMs) { again = true; continue }
       recheckSlots[i] = false
-      var file = files.objectAt(i)
-      if (file) file.reload()
+      requestReload(i)
     }
     if (again) recheckTimer.restart()
   }
 
-  // Notes and state are private: both folders are owner-only (700). Files are
-  // chmodded to 600 after every write (see privateFileCommand), because the
-  // shell writes them with its own umask (022 → 644).
-  function makePrivate(path) {
-    var cmd = NotesModel.privateFileCommand([path])
-    if (cmd) Quickshell.execDetached(cmd)
-  }
-
-  readonly property string makeDirsScript: 'umask 077
-mkdir -p "$1" "$2" && chmod 700 "$1" "$2"'
+  // Notes and state are private (0.6.2): both folders must be real,
+  // owner-only (700) directories of this user, created only when absent and
+  // never repaired or followed (NotesModel.SetupScript). Files are written
+  // 600 from the start by NotesModel.WriteScript; no mode is changed by path.
 
   readonly property var mtimeCommand: {
     var cmd = ["stat", "-c", "%n %Y", "--"]
@@ -321,14 +458,111 @@ mkdir -p "$1" "$2" && chmod 700 "$1" "$2"'
     onTriggered: root.now = Date.now()
   }
 
+  // Folder setup. Until it passes, every FileView stays on an empty path and
+  // every save is refused; a failure is logged and shown in the panel.
   Process {
     id: dirsProcess
-    command: ["sh", "-c", root.makeDirsScript, "sh", root.notesDir, root.stateDir]
+    command: NotesModel.setupCommand([root.notesDir, root.stateDir]) || ["false"]
+    stdout: StdioCollector {
+      // The folder it refused, if any.
+      onStreamFinished: {
+        var bad = text.split("\n")[0]
+        if (bad !== "") root.setupProblem = NotesModel.tildePath(bad, root.home)
+      }
+    }
     onExited: function(exitCode) {
       root.dirsReady = exitCode === 0
       root.dirsChecked = true
-      if (!root.dirsReady) console.warn("omaslots: could not create " + root.notesDir)
+      if (!root.dirsReady) {
+        console.warn("omaslots: " + root.notesDir + " and " + root.stateDir
+          + " must be real, owner-only (700) folders of yours; notes are not read or saved")
+        return
+      }
+      root.runNoteCheck()
+      stateCheck.running = true
     }
+  }
+
+  // The check before every note read and re-read (NotesModel.CheckScript).
+  Process {
+    id: notesCheck
+    command: NotesModel.checkCommand(root.notesDir, NotesModel.noteFileNames(root.maxSlots)) || ["false"]
+    stdout: StdioCollector {
+      onStreamFinished: root.takeNoteCheck(text)
+    }
+    onExited: {
+      if (!root.checkAgain || root.checkPending) return
+      root.checkAgain = false
+      Qt.callLater(root.runNoteCheck)
+    }
+  }
+
+  Process {
+    id: stateCheck
+    command: NotesModel.checkCommand(root.stateDir, ["state.json"]) || ["false"]
+    stdout: StdioCollector {
+      onStreamFinished: root.takeStateCheck(text)
+    }
+  }
+
+  // The hardened save (NotesModel.WriteScript), text on stdin. `busy` is
+  // one write from start to its end (exit, or stopped by the watchdog).
+  component SafeWriter: Process {
+    property bool busy: false
+    property real startedAt: 0
+    property string payload: ""
+    property string carried: ""
+    property string previous: ""
+    signal done(int exitCode, string text, string before)
+    stdinEnabled: true
+    function startWrite(cmd, text, before) {
+      command = cmd
+      payload = text
+      carried = text
+      previous = before
+      startedAt = Date.now()
+      busy = true
+      stdinEnabled = true
+      running = true
+    }
+    function finish(code) {
+      if (!busy) return
+      busy = false
+      done(code, carried, previous)
+    }
+    function abort() {
+      running = false
+      finish(1)
+    }
+    onStarted: {
+      write(payload)
+      payload = ""
+      stdinEnabled = false
+    }
+    onExited: function(exitCode) { finish(exitCode) }
+    stderr: StdioCollector {
+      onStreamFinished: if (text.trim() !== "") console.warn(text.trim())
+    }
+  }
+
+  Instantiator {
+    id: writers
+    model: root.maxSlots
+    delegate: SafeWriter {
+      required property int index
+      onDone: function(exitCode, text, before) { root.writeFinished(index, exitCode, text, before) }
+    }
+  }
+
+  SafeWriter {
+    id: stateWriter
+    onDone: function(exitCode, text, before) { root.stateWriteFinished(exitCode) }
+  }
+
+  Timer {
+    id: writeWatchdog
+    interval: 5000
+    onTriggered: root.stopStuckWrites()
   }
 
   // Missing files print an error on stderr and are simply left at 0.
@@ -344,39 +578,37 @@ mkdir -p "$1" "$2" && chmod 700 "$1" "$2"'
   }
 
   // One file per slot, all nine, so hidden slots keep their text. Watched, so
-  // edits made in another editor show up here.
+  // edits made in another editor show up here. Read only: saves go through
+  // the writers. A slot gets its path only once the check passed, and a
+  // change is re-read only after a fresh check (requestReload).
   Instantiator {
     id: files
     model: root.maxSlots
     delegate: FileView {
       required property int index
-      path: root.dirsChecked ? root.notesDir + "/" + (index + 1) + ".md" : ""
+      path: root.dirsReady ? root.slotPaths[index] : ""
       watchChanges: true
-      atomicWrites: true
       printErrors: false
-      onLoaded: root.takeLoaded(index, text())
-      onLoadFailed: root.takeLoaded(index, "")
-      onFileChanged: reload()
-      // Only after this plugin's own write; nothing else in the folder is touched.
-      onSaved: root.makePrivate(path)
+      onLoaded: if (path !== "" && !root.unsafeSlots[index]) root.takeLoaded(index, text())
+      onLoadFailed: if (path !== "" && !root.unsafeSlots[index]) root.takeLoaded(index, "")
+      onFileChanged: root.requestReload(index)
     }
   }
 
   FileView {
     id: stateFile
-    path: root.dirsChecked ? root.statePath : ""
+    path: root.dirsReady ? root.stateReadPath : ""
     watchChanges: false
-    atomicWrites: true
     printErrors: false
     // {"dot":N} (0.3.0) or {"dot":N,"fonts":{"4":"sans"}}; see NotesModel.parseState.
     onLoaded: {
+      if (path === "") return
       var saved = NotesModel.parseState(text())
       root.storedDot = saved.dot
       root.slotFonts = saved.fonts
       root.stateLoaded = true
     }
-    onLoadFailed: root.stateLoaded = true
-    onSaved: root.makePrivate(path)
+    onLoadFailed: if (path !== "") root.stateLoaded = true
   }
 
   // Slot colors and panel surfaces come from the theme's colors.toml. A theme
