@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "id": "s.omaslots",
+  "name": "Omaslots",
+  "version": "0.6.1",
+  "author": "Sam Velez",
+  "license": "MIT",
+  "description": "A scratchpad and clipboard holder in the Omarchy bar: 9 numbered note slots (5 to 9 if you prefer fewer) in a terminal-style panel that follows your theme, saved as plain Markdown files.",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Omaslots",
+    "description": "A throwaway scratchpad: pop it open, jot or paste something into a slot, close it.",
+    "category": "Productivity",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
