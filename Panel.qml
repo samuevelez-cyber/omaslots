@@ -345,6 +345,9 @@ Panel {
     else open()
   }
 
+  // The service checks for outside changes more often while the panel is open.
+  onOpenedChanged: if (notesService && typeof notesService.panelOpen === "boolean") notesService.panelOpen = opened
+
   function switchPanel(direction) {
     if (bar && typeof bar.switchPanelFrom === "function")
       return bar.switchPanelFrom(barIdentity, direction)
@@ -816,12 +819,9 @@ Panel {
   function openInEditor() {
     if (!notesService || editorSlot < 0) return
     // An unsafe slot is refused here, and the launch itself re-checks the
-    // folder and file (NotesModel.editorCommand).
+    // folder and file (storage.pl open, via notesService.editorCommand).
     if (typeof notesService.isSlotSafe === "function" && !notesService.isSlotSafe(editorSlot)) return
-    var path = typeof notesService.notePath === "function"
-      ? notesService.notePath(editorSlot)
-      : notesService.notesDir + "/" + (editorSlot + 1) + ".md"
-    var cmd = NotesModel.editorCommand(path)
+    var cmd = typeof notesService.editorCommand === "function" ? notesService.editorCommand(editorSlot) : null
     if (!cmd) return
     notesService.flushNotes()
     pendingEditorCommand = cmd

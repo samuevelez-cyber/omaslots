@@ -471,11 +471,16 @@ function checkWindow(rowLines, rowSources, lines, first, last, capacity) {
 
 // ---------------------------------------------------------------- safe storage
 
-// 0.6.2: nothing is read, written or opened unless its folder is a real
-// directory (not a link), owned by the user, mode exactly 700, and the file
-// is one of a fixed set of plain names that is either missing or a regular
-// file (never a link, even a dangling one, a folder, a FIFO or a device).
-// The checks run in sh right before each read, write and editor launch.
+// 0.6.3: every read, save, change check and editor launch goes through
+// storage.pl (perl, shipped with Omarchy) in the plugin folder. It walks to
+// the folder from / one checked component at a time (each a real directory
+// of root or the user that nobody else can write; the folder itself the
+// user's, mode exactly 700), then works only relative to the folder it
+// entered, opens files without following links and checks the opened file
+// itself. The file is one of a fixed set of plain names, missing or a
+// regular file of the user (never a link, a folder, a FIFO or a device).
+// See storage.pl's header. These functions only build its argv and read
+// its answers.
 
 // The only files the plugin ever touches, each directly inside its folder.
 function isStorageName(name) {
@@ -490,93 +495,104 @@ function noteFileNames(count) {
   return out
 }
 
-// safe_dir DIR: a real directory (one lstat: a link swapped in fails), ours,
-// mode exactly 700. safe_target DIR NAME: a plain name, and the file is
-// missing or a regular file.
-var StorageChecks = 'safe_dir() {\n'
-  + '  [ -n "$1" ] && [ ! -L "$1" ] && [ -d "$1" ] || return 1\n'
-  + '  [ "$(stat -c "%F %u %a" -- "$1")" = "directory $(id -u) 700" ]\n'
-  + '}\n'
-  + 'safe_target() {\n'
-  + '  case $2 in ""|.|..|*/*) return 1 ;; esac\n'
-  + '  [ -L "$1/$2" ] && return 1\n'
-  + '  [ -e "$1/$2" ] || return 0\n'
-  + '  case $(stat -c %F -- "$1/$2") in "regular file"|"regular empty file") return 0 ;; esac\n'
-  + '  return 1\n'
-  + '}\n'
+// storage.pl's own absolute path, from Qt.resolvedUrl("storage.pl")
+// ("file:///…/storage.pl"). Anything but a local file URL gives "" (and
+// then every storage command is refused).
+function fileUrlToPath(url) {
+  var s = String(url === undefined || url === null ? "" : url)
+  if (s.indexOf("file:///") !== 0) return ""
+  var p = s.slice("file://".length)
+  try { p = decodeURIComponent(p) } catch (e) { return "" }
+  return safeAbsolutePath(p) ? p : ""
+}
 
-// Setup: each folder is created (umask 077) only when nothing is there, then
-// verified. One that exists but fails the check is never repaired or
-// followed: its path goes to stdout and the script fails.
-var SetupScript = 'umask 077\n' + StorageChecks
-  + 'for d do\n'
-  + '  case $d in /*) ;; *) printf "%s\\n" "$d"; exit 1 ;; esac\n'
-  + '  if [ ! -e "$d" ] && [ ! -L "$d" ]; then\n'
-  + '    mkdir -p -- "$(dirname -- "$d")" && mkdir -- "$d" || { printf "%s\\n" "$d"; echo "omaslots: could not create $d" >&2; exit 1; }\n'
-  + '  fi\n'
-  + '  safe_dir "$d" || { printf "%s\\n" "$d"; echo "omaslots: $d is not a private folder (a real directory of yours, mode 700); not touching it" >&2; exit 1; }\n'
-  + 'done\n'
+function storageHelperOk(helper) {
+  var s = String(helper === undefined || helper === null ? "" : helper)
+  return safeAbsolutePath(s) && /\/storage\.pl$/.test(s)
+}
 
-function setupCommand(dirs) {
+// ["perl", "--", helper, mode, …]: perl stops reading its own options at
+// "--", so nothing after it is taken as a perl switch.
+function helperArgv(helper, mode, args) {
+  return ["perl", "--", String(helper), mode].concat(args)
+}
+
+// Setup: each folder's missing parts are created (700) on the anchored walk;
+// one that exists but fails the check is never repaired or followed: the
+// refused path goes to stdout and the helper exits 1.
+function setupCommand(helper, dirs) {
   var list = Array.isArray(dirs) ? dirs : [dirs]
+  if (!storageHelperOk(helper) || !list.length) return null
   for (var i = 0; i < list.length; i++) if (!safeAbsolutePath(list[i])) return null
-  return ["sh", "-c", SetupScript, "sh"].concat(list)
+  return helperArgv(helper, "setup", list.map(String))
 }
 
-// Before a read: "dir unsafe" (and exit 1), or one "<name> ok|missing|unsafe"
-// line per name.
-var CheckScript = StorageChecks
-  + 'd=$1; shift\n'
-  + 'safe_dir "$d" || { echo "dir unsafe"; exit 1; }\n'
-  + 'for n do\n'
-  + '  if safe_target "$d" "$n"; then\n'
-  + '    if [ -e "$d/$n" ]; then echo "$n ok"; else echo "$n missing"; fi\n'
-  + '  else echo "$n unsafe"; fi\n'
-  + 'done\n'
-
-function checkCommand(dir, names) {
+function listCommand(helper, mode, dir, names) {
   var list = Array.isArray(names) ? names : [names]
-  if (!safeAbsolutePath(dir) || !list.length) return null
+  if (!storageHelperOk(helper) || !safeAbsolutePath(dir) || !list.length) return null
   for (var i = 0; i < list.length; i++) if (!isStorageName(list[i])) return null
-  return ["sh", "-c", CheckScript, "sh", dir].concat(list)
+  return helperArgv(helper, mode, [String(dir)].concat(list.map(String)))
 }
 
-// CheckScript output -> { dirOk, status: { name: "ok"|"missing"|"unsafe" } }.
-// A name the script didn't report counts as unsafe.
-function parseCheck(raw, names) {
-  var text = String(raw || "")
-  var out = { dirOk: !/^dir unsafe$/m.test(text) && text !== "", status: {} }
+// Read: the text, mtime, size and identity of each file, from the opened file.
+function readCommand(helper, dir, names) { return listCommand(helper, "read", dir, names) }
+
+// Stat: the same facts without opening anything (change detection, ages).
+function statCommand(helper, dir, names) { return listCommand(helper, "stat", dir, names) }
+
+function emptyEntry(status) {
+  return { status: status, text: "", mtime: 0, size: 0, ino: "" }
+}
+
+// One file of the helper's answer -> { status, text, mtime, size, ino }.
+// "ok" and "missing" are the only statuses that allow reading or saving;
+// anything else ("unsafe", "toolarge", unknown) is passed on as not safe.
+function storageEntry(f) {
+  if (!f || typeof f !== "object") return emptyEntry("unsafe")
+  if (f.status === "missing") return emptyEntry("missing")
+  if (f.status !== "ok") return emptyEntry(f.status === "toolarge" ? "toolarge" : "unsafe")
+  return {
+    status: "ok",
+    text: typeof f.text === "string" ? f.text : "",
+    mtime: Number(f.mtime) || 0,
+    size: Number(f.size) || 0,
+    ino: String(f.ino === undefined || f.ino === null ? "" : f.ino)
+  }
+}
+
+// read/stat output -> { dirOk, files: { name: entry } }. Output that isn't
+// the helper's JSON counts as an unsafe folder; a name it didn't report
+// counts as unsafe.
+function parseStorage(raw, names) {
+  var out = { dirOk: false, files: {} }
   var list = names || []
-  for (var i = 0; i < list.length; i++) out.status[list[i]] = "unsafe"
-  if (!out.dirOk) return out
-  var lines = text.split("\n")
-  for (var l = 0; l < lines.length; l++) {
-    var m = lines[l].match(/^(\S+) (ok|missing|unsafe)$/)
-    if (m && out.status.hasOwnProperty(m[1])) out.status[m[1]] = m[2]
+  for (var i = 0; i < list.length; i++) out.files[list[i]] = emptyEntry("unsafe")
+  var data = null
+  try { data = JSON.parse(String(raw || "")) } catch (e) { return out }
+  if (!data || typeof data !== "object" || data.dir !== "ok") return out
+  out.dirOk = true
+  var files = data.files && typeof data.files === "object" ? data.files : {}
+  for (var j = 0; j < list.length; j++) {
+    if (Object.prototype.hasOwnProperty.call(files, list[j])) out.files[list[j]] = storageEntry(files[list[j]])
   }
   return out
 }
 
-// The save: the text arrives on stdin, never on the command line. The
-// folder and name are re-checked, a temp file is made INSIDE the folder
-// (mktemp: exclusive create, 600 under umask 077), filled, verified (ours,
-// 600, exactly $3 bytes, so a cut-off stdin never replaces a note), the
-// target is checked once more, and mv -T renames the temp over it (rename
-// replaces a link itself and never follows it). On any failure only the
-// temp file is removed and the old note stays as it was.
-var WriteScript = 'umask 077\n' + StorageChecks
-  + 'd=$1 n=$2 size=$3 tmp=\n'
-  + 'fail() { [ -n "$tmp" ] && rm -f -- "$tmp"; echo "omaslots: not saved: $*" >&2; exit 1; }\n'
-  + 'trap \'fail interrupted\' HUP INT TERM\n'
-  + 'case $size in ""|*[!0-9]*) fail "bad size" ;; esac\n'
-  + 'safe_dir "$d" || fail "$d is not a private folder"\n'
-  + 'safe_target "$d" "$n" || fail "$d/$n is a link or not a regular file"\n'
-  + 'tmp=$(mktemp -- "$d/.$n.XXXXXXXXXX") || { tmp=; fail "no temp file in $d"; }\n'
-  + 'cat > "$tmp" || fail "write failed"\n'
-  + '[ ! -L "$tmp" ] && [ -f "$tmp" ] && [ "$(stat -c "%u %a %s" -- "$tmp")" = "$(id -u) 600 $size" ] || fail "temp file check failed"\n'
-  + 'safe_dir "$d" || fail "$d is not a private folder"\n'
-  + 'safe_target "$d" "$n" || fail "$d/$n is a link or not a regular file"\n'
-  + 'mv -T -f -- "$tmp" "$d/$n" || fail "rename failed"\n'
+// write output (the new file's facts) -> entry, or null when there's none.
+function parseWritten(raw) {
+  var data = null
+  try { data = JSON.parse(String(raw || "")) } catch (e) { return null }
+  var f = storageEntry(data)
+  return f.status === "ok" && f.ino !== "" ? f : null
+}
+
+// What a poll compares: a different value means the file changed (or was
+// replaced, removed or turned unsafe) since it was last read or saved.
+function fileFingerprint(f) {
+  var e = f && typeof f === "object" ? f : emptyEntry("unsafe")
+  if (e.status !== "ok") return String(e.status || "unsafe")
+  return "ok " + e.ino + " " + e.mtime + " " + e.size
+}
 
 // UTF-8 bytes of a JS string (a lone surrogate counts as U+FFFD, 3 bytes).
 function utf8Length(text) {
@@ -593,9 +609,15 @@ function utf8Length(text) {
   return n
 }
 
-function writeCommand(dir, name, text) {
-  if (!safeAbsolutePath(dir) || !isStorageName(name)) return null
-  return ["sh", "-c", WriteScript, "sh", dir, String(name), String(utf8Length(text))]
+// The save: the text arrives on stdin, never on the command line, and must
+// be exactly the announced number of bytes (a cut-off stdin never replaces
+// a note). storage.pl writes a 600 temp file inside the entered folder,
+// checks it, re-checks the folder and entry, and renames it over the note
+// (rename replaces a link itself and never follows it). On any failure only
+// its own temp file is removed and the old note stays as it was.
+function writeCommand(helper, dir, name, text) {
+  if (!storageHelperOk(helper) || !safeAbsolutePath(dir) || !isStorageName(name)) return null
+  return helperArgv(helper, "write", [String(dir), String(name), String(utf8Length(text))])
 }
 
 // "~/Documents/Omaslots" for the warning line.
@@ -634,20 +656,6 @@ function formatAge(deltaMs) {
   if (d < Hour) return Math.floor(d / Minute) + "m"
   if (d < Day) return Math.floor(d / Hour) + "h"
   return Math.floor(d / Day) + "d"
-}
-
-// `stat -c '%n %Y'` output -> mtimes in ms, indexed by slot (0 = no file).
-function parseMtimes(raw, count) {
-  var out = []
-  for (var i = 0; i < count; i++) out.push(0)
-  var lines = String(raw || "").split("\n")
-  for (var l = 0; l < lines.length; l++) {
-    var m = lines[l].match(/\/(\d+)\.md (\d+)\s*$/)
-    if (!m) continue
-    var slot = parseInt(m[1], 10) - 1
-    if (slot >= 0 && slot < count) out[slot] = parseInt(m[2], 10) * 1000
-  }
-  return out
 }
 
 // ---------------------------------------------------------------- text facts
@@ -1370,16 +1378,17 @@ function saveCommand(dir, name) {
   return ["sh", "-c", SaveScript, "sh", dir, name]
 }
 
-// "Open in editor": omarchy-launch-editor on the slot's own file, only after
-// the same folder and file checks as a save (an unsafe slot is refused).
-var OpenScript = StorageChecks
-  + 'safe_dir "$1" && safe_target "$1" "$2" || { echo "omaslots: not opening $1/$2: not a private folder or not a regular file" >&2; exit 1; }\n'
-  + 'exec omarchy-launch-editor "$1/$2"\n'
-
-function editorCommand(path) {
-  if (!safeAbsolutePath(path) || !/\/[1-9]\.md$/.test(path)) return null
-  var cut = path.lastIndexOf("/")
-  return ["sh", "-c", OpenScript, "sh", path.slice(0, cut), path.slice(cut + 1)]
+// "Open in editor": storage.pl open checks the folder (anchored walk) and
+// the file (opened without following links, the opened file checked) as a
+// read does, then runs omarchy-launch-editor on the slot's own file. An
+// unsafe slot is refused. (The editor itself opens the file by path: see
+// storage.pl.)
+function editorCommand(helper, path) {
+  var p = String(path === undefined || path === null ? "" : path)
+  if (!storageHelperOk(helper) || !safeAbsolutePath(p) || !/\/[1-9]\.md$/.test(p)) return null
+  var cut = p.lastIndexOf("/")
+  if (cut < 1) return null
+  return helperArgv(helper, "open", [p.slice(0, cut), p.slice(cut + 1)])
 }
 
 // Both copies go to wl-copy on stdin as plain UTF-8 text. ("Copy as

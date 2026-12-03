@@ -12,10 +12,11 @@ Inspired by Tot (https://tot.rocks), the dots-and-text scratchpad for Mac. Omasl
 omarchy plugin add https://github.com/samuevelez-cyber/omaslots.git --enable --yes
 ```
 
-No extra packages are needed. Everything it calls ships with Omarchy: `wl-copy`
+No extra packages are needed. Everything it calls ships with Omarchy: `perl`
+(the small `storage.pl` helper that reads and saves the notes), `wl-copy`
 (copying), `omarchy-launch-editor` (Open in editor), the JetBrainsMono Nerd
-Font (panel text and icons), and standard `sh`, `mkdir`, `mktemp`, `mv`,
-`stat` and `ls`.
+Font (panel text and icons), and standard `sh`, `mkdir`, `cat` and `ls`
+(Save to Downloads).
 
 If the icon doesn't show up in your bar, place it with
 `omarchy bar put s.omaslots`.
@@ -103,15 +104,22 @@ is never written anywhere and ends with `slots reset` or a shell restart.
 
 - Notes: `~/Documents/Omaslots/1.md` to `9.md`, plain Markdown you can
   open in any editor. Saving is automatic, and an edit made in another app
-  shows up in the panel straight away.
+  shows up in the panel within a few seconds (about 1.5 s while the panel is
+  open).
 - State: `~/.local/state/omarchy/omaslots/state.json` (or under
   `$XDG_STATE_HOME`) remembers the last slot and each slot's font.
 - Both folders are created owner-only (mode 700) when missing, and every
   file the plugin writes is owner-only (mode 600) from the start: a save goes
   to a private temp file in the same folder, which then replaces the note.
-- If a folder exists but isn't a real folder of yours with mode 700, or a
-  note is a link or not a regular file, the plugin doesn't read or save it
-  and the panel shows a warning naming it (fix a folder with `chmod 700`).
+- Every read and save goes through `storage.pl` (in the plugin folder, run
+  with perl). It checks every folder from `/` down to the notes folder: each
+  must be a real folder (not a link) of yours or of root that nobody else
+  can write to. So notes can't live under a shared folder like `/tmp`.
+- If a folder exists but isn't a real folder of yours with mode 700, a folder
+  above it fails that check, or a note is a link or not a regular file of
+  yours, the plugin doesn't read or save it and the panel shows a warning
+  naming it (fix the folder itself with `chmod 700`, a folder above it with
+  `chmod go-w`).
 
 Nothing leaves your computer: the plugin makes no network connections. The
 only ways text leaves the notes folder are the ones you choose in the Share
@@ -150,6 +158,13 @@ panel and bar icon but keep the old service running.
 
 ## Changelog
 
+- **0.6.3**: security fix. Reads and saves now happen through one small
+  perl helper (`storage.pl`; perl ships with Omarchy) that checks every
+  folder from `/` down to the notes folder, works only inside the folder it
+  checked, opens a note without following links and then checks the opened
+  file itself. A note or folder swapped in after the check can no longer be
+  read or written. Outside edits are now picked up by a light check every
+  few seconds instead of a file watcher.
 - **0.6.2**: security fix. Omaslots now refuses to read or save unless the
   notes and state folders are real, owner-only folders of yours, and it
   never follows symlinks: a linked note or folder is left untouched.

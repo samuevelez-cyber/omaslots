@@ -144,16 +144,60 @@ panel = makePanel(seeded); panel.ready = true
 panel.select(8, 9); assert.equal(panel.editorSlot, 8)
 panel.select(panel.dot, 5); assert.equal(panel.editorSlot, 4, "count 9 → 5 moves the editor to slot 5")
 
-// ---- Safe storage (0.6.2). The path-based chmod helper is gone: files are
-// written 600 from the start by the hardened writer. The scripts themselves
-// are attacked in tests/safe-storage.test.js; here, the argument guards.
+// ---- Safe storage (0.6.3). The path-based chmod helper is gone: files are
+// written 600 from the start by storage.pl. The helper itself is run and
+// attacked in tests/safe-storage.test.js; here, the argv builders' guards.
+const H = "/usr/share/omarchy/plugins/omaslots/storage.pl"
 assert.equal(m.privateFileCommand, undefined, "no path-based chmod helper is left")
-assert.deepEqual(plain(m.writeCommand("/home/u/Documents/Omaslots", "4.md", "héllo")),
-  ["sh", "-c", m.WriteScript, "sh", "/home/u/Documents/Omaslots", "4.md", "6"], "size is UTF-8 bytes")
-assert.equal(m.writeCommand("relative", "1.md", ""), null, "relative folders are refused")
-assert.equal(m.writeCommand("/home/u/../etc", "1.md", ""), null, "no .. segments")
+for (const gone of ["StorageChecks", "SetupScript", "CheckScript", "WriteScript", "OpenScript", "checkCommand", "parseCheck", "parseMtimes"])
+  assert.equal(m[gone], undefined, "0.6.2 sh storage code is gone: " + gone)
+assert.deepEqual(plain(m.writeCommand(H, "/home/u/Documents/Omaslots", "4.md", "héllo")),
+  ["perl", "--", H, "write", "/home/u/Documents/Omaslots", "4.md", "6"], "size is UTF-8 bytes")
+assert.equal(m.writeCommand(H, "relative", "1.md", ""), null, "relative folders are refused")
+assert.equal(m.writeCommand(H, "/home/u/../etc", "1.md", ""), null, "no .. segments")
 for (const bad of ["", ".", "..", "../1.md", "a/1.md", "10.md", "0.md", "x.json", "-rf.md"])
-  assert.equal(m.writeCommand("/home/u/Documents/Omaslots", bad, ""), null, "name refused: " + bad)
+  assert.equal(m.writeCommand(H, "/home/u/Documents/Omaslots", bad, ""), null, "name refused: " + bad)
+for (const badHelper of ["", "storage.pl", "/tmp/other.pl", "/a/../storage.pl", null])
+  assert.equal(m.writeCommand(badHelper, "/home/u/Documents/Omaslots", "1.md", ""), null, "helper refused: " + badHelper)
+assert.deepEqual(plain(m.setupCommand(H, ["/home/u/Documents/Omaslots", "/home/u/.local/state/omarchy/omaslots"])),
+  ["perl", "--", H, "setup", "/home/u/Documents/Omaslots", "/home/u/.local/state/omarchy/omaslots"])
+assert.equal(m.setupCommand(H, ["relative/dir"]), null)
+assert.equal(m.setupCommand(H, []), null)
+assert.deepEqual(plain(m.readCommand(H, "/home/u/Documents/Omaslots", ["1.md", "2.md"])),
+  ["perl", "--", H, "read", "/home/u/Documents/Omaslots", "1.md", "2.md"])
+assert.deepEqual(plain(m.statCommand(H, "/s", ["state.json"])), ["perl", "--", H, "stat", "/s", "state.json"])
+assert.equal(m.readCommand(H, "/s", []), null)
+assert.equal(m.readCommand(H, "/s", ["../x"]), null)
+assert.equal(m.fileUrlToPath("file:///home/u/.local/share/omarchy/plugins/s.omaslots/storage.pl"),
+  "/home/u/.local/share/omarchy/plugins/s.omaslots/storage.pl")
+assert.equal(m.fileUrlToPath("file:///home/u/my%20plugins/storage.pl"), "/home/u/my plugins/storage.pl")
+assert.equal(m.fileUrlToPath("qrc:/storage.pl"), "")
+assert.equal(m.fileUrlToPath("file://host/storage.pl"), "")
+assert.equal(m.fileUrlToPath("file:///a/%0a/storage.pl"), "", "no control characters")
+// The helper's answers.
+{
+  const raw = JSON.stringify({ dir: "ok", files: {
+    "1.md": { status: "ok", text: "héllo", mtime: 1700000000123, size: 6, ino: "45:99" },
+    "2.md": { status: "missing" }, "3.md": { status: "unsafe" }, "4.md": { status: "toolarge" } } }) + "\n"
+  const r = plain(m.parseStorage(raw, ["1.md", "2.md", "3.md", "4.md", "5.md"]))
+  assert.equal(r.dirOk, true)
+  assert.deepEqual(r.files["1.md"], { status: "ok", text: "héllo", mtime: 1700000000123, size: 6, ino: "45:99" })
+  assert.equal(r.files["2.md"].status, "missing")
+  assert.equal(r.files["3.md"].status, "unsafe")
+  assert.equal(r.files["4.md"].status, "toolarge")
+  assert.equal(r.files["5.md"].status, "unsafe", "a name the helper didn't report is unsafe")
+  assert.equal(m.fileFingerprint(r.files["1.md"]), "ok 45:99 1700000000123 6")
+  assert.equal(m.fileFingerprint(r.files["2.md"]), "missing")
+  assert.notEqual(m.fileFingerprint(r.files["1.md"]), m.fileFingerprint(Object.assign({}, r.files["1.md"], { ino: "45:100" })))
+  for (const bad of ["", "dir unsafe", "{", JSON.stringify({ dir: "unsafe", files: {} })]) {
+    const b = plain(m.parseStorage(bad, ["1.md"]))
+    assert.equal(b.dirOk, false, "not ok: " + bad)
+    assert.equal(b.files["1.md"].status, "unsafe")
+  }
+  assert.deepEqual(plain(m.parseWritten('{"ino":"1:2","mtime":5,"size":3,"status":"ok"}\n')),
+    { status: "ok", text: "", mtime: 5, size: 3, ino: "1:2" })
+  assert.equal(m.parseWritten(""), null)
+}
 assert.equal(m.utf8Length("a€👍"), 1 + 3 + 4)
 assert.equal(m.tildePath("/home/u/Documents/Omaslots", "/home/u"), "~/Documents/Omaslots")
 assert.equal(m.tildePath("/home/uu/x", "/home/u"), "/home/uu/x")
@@ -182,9 +226,6 @@ assert.equal(m.formatAge(-5000), "now", "clock skew never shows a negative age")
 // 0.5.0: tabs aren't filled squares any more, so nothing fades with age.
 assert.equal(typeof m.fillMix, "undefined", "the old age fade is gone")
 
-assert.deepEqual(plain(m.parseMtimes("/home/u/Documents/Omaslots/1.md 1700000000\n/home/u/Documents/Omaslots/4.md 1700000060\n", 9)),
-  [1700000000000, 0, 0, 1700000060000, 0, 0, 0, 0, 0])
-assert.deepEqual(plain(m.parseMtimes("", 5)), [0, 0, 0, 0, 0])
 
 // ---- Text facts.
 assert.equal(m.sanitizeNote("a\r\nb\rc"), "a\nb\nc")
@@ -528,13 +569,14 @@ assert.deepEqual(plain(m.ShareActions), ["copyPlain", "copyMarkdown", "save", "o
 for (const id of plain(m.ShareActions)) assert.ok(("share." + id) in catalog, "share label in en.json: " + id)
 
 // ---- Open in editor.
-// 0.6.2: the launch re-checks the folder and file first (tests/safe-storage.test.js).
-assert.deepEqual(plain(m.editorCommand("/home/u/Documents/Omaslots/4.md")),
-  ["sh", "-c", m.OpenScript, "sh", "/home/u/Documents/Omaslots", "4.md"])
-assert.ok(/exec omarchy-launch-editor "\$1\/\$2"/.test(m.OpenScript))
-assert.equal(m.editorCommand("/home/u/Documents/Omaslots/../x/4.md"), null)
-assert.equal(m.editorCommand("/home/u/notes.txt"), null)
-assert.equal(m.editorCommand("4.md"), null)
+// 0.6.3: storage.pl open re-checks the folder and file first (tests/safe-storage.test.js).
+assert.deepEqual(plain(m.editorCommand(H, "/home/u/Documents/Omaslots/4.md")),
+  ["perl", "--", H, "open", "/home/u/Documents/Omaslots", "4.md"])
+assert.equal(m.editorCommand(H, "/home/u/Documents/Omaslots/../x/4.md"), null)
+assert.equal(m.editorCommand(H, "/home/u/notes.txt"), null)
+assert.equal(m.editorCommand(H, "4.md"), null)
+assert.equal(m.editorCommand(H, "/4.md"), null)
+assert.equal(m.editorCommand("", "/home/u/Documents/Omaslots/4.md"), null)
 assert.deepEqual(plain(m.ClipboardCommand), ["wl-copy", "--type", "text/plain;charset=utf-8"])
 
 // ================================================================ 0.4.1
@@ -758,7 +800,7 @@ function typingRig(opts) {
     rig.reads.push({ live: true })        // chmod: reads whatever is there when it runs
   }
   rig.snapshotLive = (i) => { if (rig.reads[i].live) rig.reads[i] = { text: rig.disk } }  // a read that started now
-  rig.deliver = (i) => {             // FileView.onLoaded -> Service.takeLoaded
+  rig.deliver = (i) => {             // a storage.pl read -> Service.takeLoaded
     const r = rig.reads.splice(i, 1)[0]
     const disk = r.live ? rig.disk : r.text
     const plan = decide(disk, svc.notes, svc.dirty, svc.pending, { now: rig.t, typedAt: svc.typedAt })
@@ -1331,42 +1373,38 @@ assert.ok(!/editor\.text\s*=\s*fresh\s*\n\s*editor\.cursorPosition = Math\.min\(
 assert.ok(/notesService\.flushNotes\(\)/.test(panelSrc.slice(panelSrc.indexOf("function loadSlot"), panelSrc.indexOf("function selectDot"))),
   "switching slots flushes the pending save first")
 
-// ---- Data paths and privacy (Service.qml). 0.6.2: the notes and state
-// folders must be verified private (created 700 only when absent, never
-// repaired), and notes and state.json are written only by the hardened
-// writer: FileViews only read, and only after the check.
+// ---- Data paths and privacy (Service.qml). 0.6.3: the notes and state
+// folders must be verified private (anchored walk from /, created 700 only
+// when absent, never repaired), and notes and state.json are read, polled,
+// written and opened only through storage.pl: no FileView ever opens them.
+// (Setup itself runs for real in tests/safe-storage.test.js, case k.)
 assert.ok(/readonly property string notesDir: home \+ "\/Documents\/Omaslots"/.test(serviceSrc), "notes dir path")
 assert.ok(/readonly property string stateDir: stateHome \+ "\/omarchy\/omaslots"/.test(serviceSrc), "state dir path")
-assert.ok(/command: NotesModel\.setupCommand\(\[root\.notesDir, root\.stateDir\]\)/.test(serviceSrc),
-  "both folders go through SetupScript")
+assert.ok(/command: NotesModel\.setupCommand\(root\.helperPath, \[root\.notesDir, root\.stateDir\]\)/.test(serviceSrc),
+  "both folders go through storage.pl setup")
+assert.ok(/helperPath: NotesModel\.fileUrlToPath\(String\(Qt\.resolvedUrl\("storage\.pl"\)\)\)/.test(serviceSrc),
+  "the helper is the plugin's own storage.pl")
+assert.ok(fs.existsSync(path.join(__dirname, "..", "storage.pl")), "storage.pl ships in the plugin root")
 assert.ok(!/makePrivate|privateFileCommand|chmod/.test(serviceSrc), "nothing is chmodded by path")
 assert.ok(!/onSaved:|setText\(|atomicWrites/.test(serviceSrc), "no FileView writes anything")
 assert.ok(!/dirsChecked \?/.test(serviceSrc), "dirsChecked alone never enables a file path")
-assert.ok(/path: root\.dirsReady \? root\.slotPaths\[index\] : ""/.test(serviceSrc), "a note is read only after its check")
-assert.ok(/path: root\.dirsReady \? root\.stateReadPath : ""/.test(serviceSrc), "state is read only after its check")
-assert.ok(/onFileChanged: root\.requestReload\(index\)/.test(serviceSrc), "a file change is re-checked before the re-read")
+{
+  const views = serviceSrc.match(/\bFileView \{[\s\S]*?\n  \}/g) || []
+  assert.equal(views.length, 1, "one FileView left: the theme colors")
+  assert.ok(/path: root\.themeColorsPath/.test(views[0]) && !/watchChanges: true/.test(views[0]), "and it is the theme file, unwatched")
+}
+assert.ok(!/slotPaths|stateReadPath|onFileChanged|"stat", "-c"/.test(serviceSrc), "no path-based reads, watchers or stat -c left")
+assert.ok(/NotesModel\.readCommand\(helperPath, notesDir, names\)/.test(serviceSrc), "notes are read by storage.pl read")
+assert.ok(/NotesModel\.statCommand\(root\.helperPath, root\.notesDir/.test(serviceSrc), "changes are polled by storage.pl stat")
+assert.ok(/NotesModel\.readCommand\(root\.helperPath, root\.stateDir, \["state\.json"\]\)/.test(serviceSrc), "state is read by storage.pl read")
+assert.ok(/interval: root\.panelOpen \? 1500 : 5000/.test(serviceSrc), "poll: 1.5 s open, 5 s closed")
+assert.ok(/onOpenedChanged: .*notesService\.panelOpen = opened/.test(panelSrc), "the panel tells the service when it is open")
+assert.ok(/notesService\.editorCommand\(editorSlot\)/.test(panelSrc), "Open in editor goes through storage.pl open")
 assert.ok(/readonly property bool ready: dirsReady &&/.test(serviceSrc))
 {
-  const os = require("node:os")
-  const { spawnSync } = require("node:child_process")
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omaslots-dirs-"))
-  try {
-    const notes = path.join(dir, "Documents", "Omaslots")      // new, parent too
-    const state = path.join(dir, "state", "omarchy", "omaslots")
-    let cmd = plain(m.setupCommand([notes, state]))
-    let r = spawnSync(cmd[0], cmd.slice(1))
-    assert.equal(r.status, 0, String(r.stderr))
-    assert.equal(fs.statSync(notes).mode & 0o777, 0o700, "new notes dir is 700")
-    assert.equal(fs.statSync(path.join(dir, "Documents")).mode & 0o777, 0o700, "a parent it creates is 700 too")
-    assert.equal(fs.statSync(state).mode & 0o777, 0o700, "new state dir is 700")
-    fs.chmodSync(state, 0o755)                                   // already there, too open
-    r = spawnSync(cmd[0], cmd.slice(1), { encoding: "utf8" })
-    assert.notEqual(r.status, 0, "an existing 755 folder fails setup")
-    assert.equal(r.stdout.trim(), state, "and setup names it")
-    assert.equal(fs.statSync(state).mode & 0o777, 0o755, "it is never repaired")
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true })
-  }
+  // Slot switching stays memory-only: selectDot reads nothing from disk.
+  const sel = serviceSrc.slice(serviceSrc.indexOf("function selectDot"), serviceSrc.indexOf("function flushNotes"))
+  assert.ok(sel.length > 0 && !/runRead|requestReload|readCommand/.test(sel), "selectDot reads nothing from disk")
 }
 
 console.log("notes-model: all assertions passed")
